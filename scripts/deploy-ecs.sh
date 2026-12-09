@@ -62,23 +62,35 @@ for service in "${services[@]}"; do
   echo "Started rollout of $service to $new_task_definition"
 done
 
-# One batched wait for all rollouts in parallel, instead of six serial waits.
-echo "Waiting for all services to stabilize..."
-aws ecs wait services-stable \
-  --cluster "$cluster" --services "${services[@]}" --region "$region"
-
-# services-stable also reports "stable" after a circuit-breaker rollback, so confirm each primary deployment actually COMPLETED.
+poll_interval=15
+deadline=$(( SECONDS + 15 * 60 ))
 deploy_failed=0
-for service in "${services[@]}"; do
-  rollout_state=$(aws ecs describe-services \
-    --cluster "$cluster" --services "$service" --region "$region" \
-    --query 'services[0].deployments[?status==`PRIMARY`].rolloutState | [0]' --output text)
-  if [[ "$rollout_state" != "COMPLETED" ]]; then
-    echo "Rollout of $service did not complete (rolloutState=$rollout_state); likely rolled back by the circuit breaker" >&2
-    deploy_failed=1
-  else
-    echo "Confirmed $service rollout COMPLETED"
-  fi
+pending=("${services[@]}")
+
+echo "Waiting for all services to stabilize..."
+while [[ "${#pending[@]}" -gt 0 && "$SECONDS" -lt "$deadline" ]]; do
+  still_pending=()
+  for service in "${pending[@]}"; do
+    rollout_state=$(aws ecs describe-services \
+      --cluster "$cluster" --services "$service" --region "$region" \
+      --query 'services[0].deployments[?status==`PRIMARY`].rolloutState | [0]' --output text)
+    case "$rollout_state" in
+      COMPLETED)
+        echo "Confirmed $service rollout COMPLETED" ;;
+      FAILED)
+        echo "Rollout of $service FAILED; rolled back by the deployment circuit breaker" >&2
+        deploy_failed=1 ;;
+      *)
+        still_pending+=("$service") ;;  # IN_PROGRESS or unknown: keep polling
+    esac
+  done
+  pending=("${still_pending[@]}")
+  [[ "${#pending[@]}" -gt 0 ]] && sleep "$poll_interval"
 done
+
+if [[ "${#pending[@]}" -gt 0 ]]; then
+  echo "Timed out waiting for: ${pending[*]} (still not COMPLETED after 15 min)" >&2
+  deploy_failed=1
+fi
 
 [[ "$deploy_failed" -eq 0 ]] || { echo "One or more services failed to roll out." >&2; exit 1; }
